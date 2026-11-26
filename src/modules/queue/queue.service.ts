@@ -35,9 +35,7 @@ export class QueueService {
   constructor(
     @InjectDataSource()
     private readonly dataSource: DataSource,
-
     private readonly queueGateway: QueueGateway,
-
     private readonly queueHistoryService: QueueHistoryService,
   ) {}
 
@@ -160,7 +158,6 @@ export class QueueService {
 
       const savedQueue = await queueRepository.save(queue);
 
-      // Record queue creation in history.
       await this.queueHistoryService.create({
         manager,
         queue: savedQueue,
@@ -186,169 +183,199 @@ export class QueueService {
     return result.response;
   }
 
-  // Create Queue Entry.
-  async create(
-    businessId: string,
-    ownerId: string,
-    createQueueDto: CreateQueueDto,
-  ) {
-    const result = await this.dataSource.transaction(async (manager) => {
-      const businessRepository = manager.getRepository(Business);
-      const userRepository = manager.getRepository(User);
-      const appointmentRepository = manager.getRepository(Appointment);
-      const queueRepository = manager.getRepository(Queue);
+  // Create Queue Entry
+ 
+async create(
+  businessId: string,
+  ownerId: string,
+  createQueueDto: CreateQueueDto,
+) {
+  const result = await this.dataSource.transaction(async (manager) => {
+    const businessRepository = manager.getRepository(Business);
+    const userRepository = manager.getRepository(User);
+    const appointmentRepository = manager.getRepository(Appointment);
+    const queueRepository = manager.getRepository(Queue);
 
-      // Check business ownership and lock business.
-      const business = await businessRepository.findOne({
+    // Check business ownership and lock business.
+    const business = await businessRepository.findOne({
+      where: {
+        id: businessId,
+        owner: { id: ownerId },
+      },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (!business) {
+      throw new NotFoundException(QueueMessages.BUSINESS_NOT_FOUND);
+    }
+
+    // Find user and load their name.
+    const user = await userRepository
+      .createQueryBuilder('user')
+      .addSelect(['user.firstName', 'user.lastName'])
+      .where('user.id = :userId', {
+        userId: createQueueDto.userId,
+      })
+      .getOne();
+
+    if (!user) {
+      throw new NotFoundException(QueueMessages.USER_NOT_FOUND);
+    }
+
+    // Check active queue entry.
+    const activeQueue = await queueRepository
+      .createQueryBuilder('queue')
+      .innerJoin('queue.business', 'business')
+      .innerJoin('queue.user', 'user')
+      .where('business.id = :businessId', { businessId })
+      .andWhere('user.id = :userId', {
+        userId: createQueueDto.userId,
+      })
+      .andWhere('queue.status IN (:...statuses)', {
+        statuses: [
+          QueueStatus.WAITING,
+          QueueStatus.CALLED,
+          QueueStatus.SERVING,
+        ],
+      })
+      .getOne();
+
+    if (activeQueue) {
+      throw new ConflictException(
+        QueueMessages.QUEUE_ALREADY_EXISTS,
+      );
+    }
+
+    let appointment: Appointment | null = null;
+
+    // Check optional appointment.
+    if (createQueueDto.appointmentId) {
+      // Lock only the appointment row. No JOINs are used here.
+      appointment = await appointmentRepository
+        .createQueryBuilder('appointment')
+        .setLock('pessimistic_write')
+        .where('appointment.id = :appointmentId', {
+          appointmentId: createQueueDto.appointmentId,
+        })
+        .getOne();
+
+      if (!appointment) {
+        throw new NotFoundException(
+          QueueMessages.APPOINTMENT_NOT_FOUND,
+        );
+      }
+
+      // Validate appointment ownership and business.
+      const appointmentRelations = await appointmentRepository
+  .createQueryBuilder('appointment')
+  .leftJoin('appointment.business', 'business')
+  .leftJoin('appointment.user', 'user')
+  .select([
+    'appointment.id',
+    'business.id',
+    'user.id',
+  ])
+  .where('appointment.id = :appointmentId', {
+    appointmentId: appointment.id,
+  })
+  .getOne();
+
+if (
+  !appointmentRelations ||
+  appointmentRelations.business?.id !== businessId ||
+  appointmentRelations.user?.id !== user.id
+) {
+  throw new NotFoundException(
+    QueueMessages.APPOINTMENT_NOT_FOUND,
+  );
+}
+
+      // Only pending or confirmed appointments can enter the queue.
+      if (
+        appointment.status !== AppointmentStatus.PENDING &&
+        appointment.status !== AppointmentStatus.CONFIRMED
+      ) {
+        throw new BadRequestException(
+          QueueMessages.QUEUE_INVALID_STATUS,
+        );
+      }
+
+      // Prevent an appointment from being added to the queue twice.
+      const existingQueue = await queueRepository.findOne({
         where: {
-          id: businessId,
-          owner: { id: ownerId },
+          appointment: { id: appointment.id },
         },
-        lock: { mode: 'pessimistic_write' },
       });
 
-      if (!business) {
-        throw new NotFoundException(QueueMessages.BUSINESS_NOT_FOUND);
+      if (existingQueue) {
+        throw new ConflictException(
+          QueueMessages.APPOINTMENT_ALREADY_QUEUED,
+        );
       }
+    }
 
-      // Find user and load their name.
-      const user = await userRepository
-        .createQueryBuilder('user')
-        .addSelect(['user.firstName', 'user.lastName'])
-        .where('user.id = :userId', {
-          userId: createQueueDto.userId,
-        })
-        .getOne();
+    // Generate queue number.
+    const lastQueue = await queueRepository
+      .createQueryBuilder('queue')
+      .innerJoin('queue.business', 'business')
+      .where('business.id = :businessId', { businessId })
+      .orderBy('queue.queueNumber', 'DESC')
+      .getOne();
 
-      if (!user) {
-        throw new NotFoundException(QueueMessages.USER_NOT_FOUND);
-      }
+    const queueNumber = (lastQueue?.queueNumber ?? 0) + 1;
 
-      // Check active queue entry.
-      const activeQueue = await queueRepository
-        .createQueryBuilder('queue')
-        .innerJoin('queue.business', 'business')
-        .innerJoin('queue.user', 'user')
-        .where('business.id = :businessId', { businessId })
-        .andWhere('user.id = :userId', {
-          userId: createQueueDto.userId,
-        })
-        .andWhere('queue.status IN (:...statuses)', {
-          statuses: [
-            QueueStatus.WAITING,
-            QueueStatus.CALLED,
-            QueueStatus.SERVING,
-          ],
-        })
-        .getOne();
+    // Build customer name from the registered user.
+    const customerName =
+      [user.firstName, user.lastName]
+        .filter(Boolean)
+        .join(' ')
+        .trim() || null;
 
-      if (activeQueue) {
-        throw new ConflictException(QueueMessages.QUEUE_ALREADY_EXISTS);
-      }
-
-      let appointment: Appointment | null = null;
-
-      // Check optional appointment.
-      if (createQueueDto.appointmentId) {
-        appointment = await appointmentRepository.findOne({
-          where: {
-            id: createQueueDto.appointmentId,
-          },
-          relations: {
-            business: true,
-            user: true,
-          },
-        });
-
-        if (!appointment || appointment.business.id !== businessId) {
-          throw new NotFoundException(
-            QueueMessages.APPOINTMENT_NOT_FOUND,
-          );
-        }
-
-        if (appointment.user.id !== user.id) {
-          throw new BadRequestException(
-            QueueMessages.APPOINTMENT_NOT_FOUND,
-          );
-        }
-
-        if (
-          appointment.status === AppointmentStatus.CANCELLED ||
-          appointment.status === AppointmentStatus.COMPLETED
-        ) {
-          throw new BadRequestException(
-            QueueMessages.QUEUE_INVALID_STATUS,
-          );
-        }
-
-        const existingQueue = await queueRepository.findOne({
-          where: {
-            appointment: { id: appointment.id },
-          },
-        });
-
-        if (existingQueue) {
-          throw new ConflictException(
-            QueueMessages.APPOINTMENT_ALREADY_QUEUED,
-          );
-        }
-      }
-
-      // Generate queue number.
-      const lastQueue = await queueRepository
-        .createQueryBuilder('queue')
-        .innerJoin('queue.business', 'business')
-        .where('business.id = :businessId', { businessId })
-        .orderBy('queue.queueNumber', 'DESC')
-        .getOne();
-
-      const queueNumber = (lastQueue?.queueNumber ?? 0) + 1;
-
-      // Build customer name from the registered user.
-      const customerName =
-        [user.firstName, user.lastName]
-          .filter(Boolean)
-          .join(' ')
-          .trim() || null;
-
-      // Create queue entry.
-      const queue = queueRepository.create({
-        queueNumber,
-        customerName,
-        status: QueueStatus.WAITING,
-        joinedAt: new Date(),
-        business,
-        user,
-        appointment,
-      });
-
-      const savedQueue = await queueRepository.save(queue);
-
-      // Record queue creation in history.
-      await this.queueHistoryService.create({
-        manager,
-        queue: savedQueue,
-        event: QueueEvent.CREATED,
-        previousStatus: null,
-        newStatus: QueueStatus.WAITING,
-        changedById: ownerId,
-      });
-
-      return {
-        response: {
-          message: QueueMessages.QUEUE_CREATED,
-          data: savedQueue,
-        },
-        eventPayload: this.createEventPayload(savedQueue, businessId),
-      };
+    // Create queue entry.
+    const queue = queueRepository.create({
+      queueNumber,
+      customerName,
+      status: QueueStatus.WAITING,
+      joinedAt: new Date(),
+      business,
+      user,
+      appointment,
     });
 
-    // Emit only after successful transaction commit.
-    this.queueGateway.emitQueueCreated(result.eventPayload);
-    this.queueGateway.emitPredictionUpdated(businessId);
+    const savedQueue = await queueRepository.save(queue);
 
-    return result.response;
-  }
+    // Mark appointment as checked in within the same transaction.
+    if (appointment) {
+      appointment.status = AppointmentStatus.CHECKED_IN;
+      await appointmentRepository.save(appointment);
+    }
+
+    // Record queue creation in history.
+    await this.queueHistoryService.create({
+      manager,
+      queue: savedQueue,
+      event: QueueEvent.CREATED,
+      previousStatus: null,
+      newStatus: QueueStatus.WAITING,
+      changedById: ownerId,
+    });
+
+    return {
+      response: {
+        message: QueueMessages.QUEUE_CREATED,
+        data: savedQueue,
+      },
+      eventPayload: this.createEventPayload(savedQueue, businessId),
+    };
+  });
+
+  // Emit only after successful transaction commit.
+  this.queueGateway.emitQueueCreated(result.eventPayload);
+  this.queueGateway.emitPredictionUpdated(businessId);
+
+  return result.response;
+}
+
 
   // Update Queue Status.
   async updateStatus(
@@ -532,7 +559,7 @@ export class QueueService {
       };
     });
 
-    // Emit after successful transaction commit.
+    // Emit only after successful transaction commit.
     this.queueGateway.emitQueueCancelled(result.eventPayload);
     this.queueGateway.emitPredictionUpdated(businessId);
 
