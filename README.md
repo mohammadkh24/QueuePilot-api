@@ -17,6 +17,7 @@ A NestJS backend that lets businesses manage services, appointments, and custome
 
 ---
 
+
 ## Features
 
 - **Authentication:** sign up, sign in, and JWT refresh
