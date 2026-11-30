@@ -1,3 +1,4 @@
+
 import {
   WebSocketGateway,
   WebSocketServer,
@@ -33,6 +34,7 @@ export interface QueueEventPayload {
   id: string;
   businessId: string;
   queueNumber: number;
+  customerName: string | null;
   status: QueueStatus;
   joinedAt: Date;
   calledAt: Date | null;
@@ -46,7 +48,9 @@ export interface QueueEventPayload {
     origin: '*',
   },
 })
-export class QueueGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class QueueGateway
+  implements OnGatewayConnection, OnGatewayDisconnect
+{
   @WebSocketServer()
   server: Server;
 
@@ -56,10 +60,9 @@ export class QueueGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly dataSource: DataSource,
   ) {}
 
-  async handleConnection(client: Socket) {
+  async handleConnection(client: Socket): Promise<void> {
     try {
       const authToken = client.handshake.auth?.token;
-
       const authorization = client.handshake.headers.authorization;
 
       const headerToken =
@@ -73,7 +76,9 @@ export class QueueGateway implements OnGatewayConnection, OnGatewayDisconnect {
         throw new Error('Missing token');
       }
 
-      const secret = this.configService.get<string>('jwt.accessTokenSecret');
+      const secret = this.configService.get<string>(
+        'jwt.accessTokenSecret',
+      );
 
       if (!secret) {
         throw new Error('JWT secret is not configured');
@@ -97,7 +102,7 @@ export class QueueGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
   }
 
-  handleDisconnect(client: Socket) {
+  handleDisconnect(client: Socket): void {
     // Socket.IO automatically removes disconnected clients from rooms.
   }
 
@@ -119,14 +124,16 @@ export class QueueGateway implements OnGatewayConnection, OnGatewayDisconnect {
     const { businessId } = payload;
 
     // Check whether the user owns this business.
-    const business = await this.dataSource.getRepository(Business).findOne({
-      where: {
-        id: businessId,
-        owner: {
-          id: user.id,
+    const business = await this.dataSource
+      .getRepository(Business)
+      .findOne({
+        where: {
+          id: businessId,
+          owner: {
+            id: user.id,
+          },
         },
-      },
-    });
+      });
 
     // Business owner can join directly.
     if (business) {
@@ -193,23 +200,33 @@ export class QueueGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   // Emit when a new customer joins the queue.
-  emitQueueCreated(payload: QueueEventPayload) {
+  emitQueueCreated(payload: QueueEventPayload): void {
     this.server
       .to(`business:${payload.businessId}`)
       .emit('queue:created', payload);
   }
 
   // Emit when a queue entry status changes.
-  emitQueueUpdated(payload: QueueEventPayload) {
+  emitQueueUpdated(payload: QueueEventPayload): void {
     this.server
       .to(`business:${payload.businessId}`)
       .emit('queue:updated', payload);
   }
 
   // Emit when a queue entry is cancelled.
-  emitQueueCancelled(payload: QueueEventPayload) {
+  emitQueueCancelled(payload: QueueEventPayload): void {
     this.server
       .to(`business:${payload.businessId}`)
       .emit('queue:cancelled', payload);
+  }
+
+  // Emit when queue predictions need to be refreshed.
+  emitPredictionUpdated(businessId: string): void {
+    this.server
+      .to(`business:${businessId}`)
+      .emit('queue:prediction-updated', {
+        businessId,
+        updatedAt: new Date(),
+      });
   }
 }

@@ -1,3 +1,4 @@
+
 import {
   Injectable,
   NotFoundException,
@@ -21,15 +22,21 @@ import { QueueMessages } from '../../common/enums/messages.enum';
 import { QueueStatus } from './enums/queue-status.enum';
 import { AppointmentStatus } from '../appointment/enums/appointment-status.enum';
 
-import { QueueGateway, QueueEventPayload } from './gateways/queue.gateway';
+import {
+  QueueGateway,
+  QueueEventPayload,
+} from './gateways/queue.gateway';
+
+import { QueueHistoryService } from '../queue-history/queue-history.service';
+import { QueueEvent } from '../queue-history/enums/queue-event.enum';
 
 @Injectable()
 export class QueueService {
   constructor(
     @InjectDataSource()
     private readonly dataSource: DataSource,
-
     private readonly queueGateway: QueueGateway,
+    private readonly queueHistoryService: QueueHistoryService,
   ) {}
 
   // List queue entries for the business owner.
@@ -41,8 +48,7 @@ export class QueueService {
   ) {
     const currentPage = Math.max(1, page);
     const currentLimit = Math.min(100, Math.max(1, limit));
-    
-  
+
     const query = this.dataSource
       .getRepository(Queue)
       .createQueryBuilder('queue')
@@ -73,9 +79,9 @@ export class QueueService {
       .addOrderBy('queue.queueNumber', 'ASC')
       .skip((currentPage - 1) * currentLimit)
       .take(currentLimit);
-  
+
     const [data, total] = await query.getManyAndCount();
-  
+
     return {
       data,
       meta: {
@@ -106,10 +112,11 @@ export class QueueService {
       })
       .orderBy('queue.joinedAt', 'DESC')
       .getOne();
+
     return { data };
   }
 
-  // Create a queue entry for a walk-in customer without creating a user account.
+  // Create a queue entry for a walk-in customer.
   async createWalkIn(
     businessId: string,
     ownerId: string,
@@ -118,12 +125,18 @@ export class QueueService {
     const result = await this.dataSource.transaction(async (manager) => {
       const businessRepository = manager.getRepository(Business);
       const queueRepository = manager.getRepository(Queue);
+
       const business = await businessRepository.findOne({
-        where: { id: businessId, owner: { id: ownerId } },
+        where: {
+          id: businessId,
+          owner: { id: ownerId },
+        },
         lock: { mode: 'pessimistic_write' },
       });
-      if (!business)
+
+      if (!business) {
         throw new NotFoundException(QueueMessages.BUSINESS_NOT_FOUND);
+      }
 
       const lastQueue = await queueRepository
         .createQueryBuilder('queue')
@@ -142,134 +155,17 @@ export class QueueService {
         user: null,
         appointment: null,
       });
-      const savedQueue = await queueRepository.save(queue);
-      return {
-        response: { message: QueueMessages.QUEUE_CREATED, data: savedQueue },
-        eventPayload: this.createEventPayload(savedQueue, businessId),
-      };
-    });
-
-    this.queueGateway.emitQueueCreated(result.eventPayload);
-    return result.response;
-  }
-
-  // Create Queue Entry
-  async create(
-    businessId: string,
-    ownerId: string,
-    createQueueDto: CreateQueueDto,
-  ) {
-    const result = await this.dataSource.transaction(async (manager) => {
-      const businessRepository = manager.getRepository(Business);
-      const userRepository = manager.getRepository(User);
-      const appointmentRepository = manager.getRepository(Appointment);
-      const queueRepository = manager.getRepository(Queue);
-
-      // Check Business Ownership And Lock Business
-      const business = await businessRepository.findOne({
-        where: {
-          id: businessId,
-          owner: { id: ownerId },
-        },
-        lock: { mode: 'pessimistic_write' },
-      });
-
-      if (!business) {
-        throw new NotFoundException(QueueMessages.BUSINESS_NOT_FOUND);
-      }
-
-      // Check User
-      const user = await userRepository.findOne({
-        where: { id: createQueueDto.userId },
-      });
-
-      if (!user) {
-        throw new NotFoundException(QueueMessages.USER_NOT_FOUND);
-      }
-
-      // Check Active Queue Entry
-      const activeQueue = await queueRepository
-        .createQueryBuilder('queue')
-        .innerJoin('queue.business', 'business')
-        .innerJoin('queue.user', 'user')
-        .where('business.id = :businessId', { businessId })
-        .andWhere('user.id = :userId', {
-          userId: createQueueDto.userId,
-        })
-        .andWhere('queue.status IN (:...statuses)', {
-          statuses: [
-            QueueStatus.WAITING,
-            QueueStatus.CALLED,
-            QueueStatus.SERVING,
-          ],
-        })
-        .getOne();
-
-      if (activeQueue) {
-        throw new ConflictException(QueueMessages.QUEUE_ALREADY_EXISTS);
-      }
-
-      let appointment: Appointment | null = null;
-
-      // Check Optional Appointment
-      if (createQueueDto.appointmentId) {
-        appointment = await appointmentRepository.findOne({
-          where: {
-            id: createQueueDto.appointmentId,
-          },
-          relations: {
-            business: true,
-            user: true,
-          },
-        });
-
-        if (!appointment || appointment.business.id !== businessId) {
-          throw new NotFoundException(QueueMessages.APPOINTMENT_NOT_FOUND);
-        }
-
-        if (appointment.user.id !== user.id) {
-          throw new BadRequestException(QueueMessages.APPOINTMENT_NOT_FOUND);
-        }
-
-        if (
-          appointment.status === AppointmentStatus.CANCELLED ||
-          appointment.status === AppointmentStatus.COMPLETED
-        ) {
-          throw new BadRequestException(QueueMessages.QUEUE_INVALID_STATUS);
-        }
-
-        const existingQueue = await queueRepository.findOne({
-          where: {
-            appointment: { id: appointment.id },
-          },
-        });
-
-        if (existingQueue) {
-          throw new ConflictException(QueueMessages.APPOINTMENT_ALREADY_QUEUED);
-        }
-      }
-
-      // Generate Queue Number
-      const lastQueue = await queueRepository
-        .createQueryBuilder('queue')
-        .innerJoin('queue.business', 'business')
-        .where('business.id = :businessId', { businessId })
-        .orderBy('queue.queueNumber', 'DESC')
-        .getOne();
-
-      const queueNumber = (lastQueue?.queueNumber ?? 0) + 1;
-
-      // Create Queue Entry
-      const queue = queueRepository.create({
-        queueNumber,
-        status: QueueStatus.WAITING,
-        joinedAt: new Date(),
-        business,
-        user,
-        appointment,
-      });
 
       const savedQueue = await queueRepository.save(queue);
+
+      await this.queueHistoryService.create({
+        manager,
+        queue: savedQueue,
+        event: QueueEvent.CREATED,
+        previousStatus: null,
+        newStatus: QueueStatus.WAITING,
+        changedById: ownerId,
+      });
 
       return {
         response: {
@@ -280,13 +176,208 @@ export class QueueService {
       };
     });
 
-    // Emit only after successful transaction commit
+    // Emit only after successful transaction commit.
     this.queueGateway.emitQueueCreated(result.eventPayload);
+    this.queueGateway.emitPredictionUpdated(businessId);
 
     return result.response;
   }
 
-  // Update Queue Status
+  // Create Queue Entry
+ 
+async create(
+  businessId: string,
+  ownerId: string,
+  createQueueDto: CreateQueueDto,
+) {
+  const result = await this.dataSource.transaction(async (manager) => {
+    const businessRepository = manager.getRepository(Business);
+    const userRepository = manager.getRepository(User);
+    const appointmentRepository = manager.getRepository(Appointment);
+    const queueRepository = manager.getRepository(Queue);
+
+    // Check business ownership and lock business.
+    const business = await businessRepository.findOne({
+      where: {
+        id: businessId,
+        owner: { id: ownerId },
+      },
+      lock: { mode: 'pessimistic_write' },
+    });
+
+    if (!business) {
+      throw new NotFoundException(QueueMessages.BUSINESS_NOT_FOUND);
+    }
+
+    // Find user and load their name.
+    const user = await userRepository
+      .createQueryBuilder('user')
+      .addSelect(['user.firstName', 'user.lastName'])
+      .where('user.id = :userId', {
+        userId: createQueueDto.userId,
+      })
+      .getOne();
+
+    if (!user) {
+      throw new NotFoundException(QueueMessages.USER_NOT_FOUND);
+    }
+
+    // Check active queue entry.
+    const activeQueue = await queueRepository
+      .createQueryBuilder('queue')
+      .innerJoin('queue.business', 'business')
+      .innerJoin('queue.user', 'user')
+      .where('business.id = :businessId', { businessId })
+      .andWhere('user.id = :userId', {
+        userId: createQueueDto.userId,
+      })
+      .andWhere('queue.status IN (:...statuses)', {
+        statuses: [
+          QueueStatus.WAITING,
+          QueueStatus.CALLED,
+          QueueStatus.SERVING,
+        ],
+      })
+      .getOne();
+
+    if (activeQueue) {
+      throw new ConflictException(
+        QueueMessages.QUEUE_ALREADY_EXISTS,
+      );
+    }
+
+    let appointment: Appointment | null = null;
+
+    // Check optional appointment.
+    if (createQueueDto.appointmentId) {
+      // Lock only the appointment row. No JOINs are used here.
+      appointment = await appointmentRepository
+        .createQueryBuilder('appointment')
+        .setLock('pessimistic_write')
+        .where('appointment.id = :appointmentId', {
+          appointmentId: createQueueDto.appointmentId,
+        })
+        .getOne();
+
+      if (!appointment) {
+        throw new NotFoundException(
+          QueueMessages.APPOINTMENT_NOT_FOUND,
+        );
+      }
+
+      // Validate appointment ownership and business.
+      const appointmentRelations = await appointmentRepository
+  .createQueryBuilder('appointment')
+  .leftJoin('appointment.business', 'business')
+  .leftJoin('appointment.user', 'user')
+  .select([
+    'appointment.id',
+    'business.id',
+    'user.id',
+  ])
+  .where('appointment.id = :appointmentId', {
+    appointmentId: appointment.id,
+  })
+  .getOne();
+
+if (
+  !appointmentRelations ||
+  appointmentRelations.business?.id !== businessId ||
+  appointmentRelations.user?.id !== user.id
+) {
+  throw new NotFoundException(
+    QueueMessages.APPOINTMENT_NOT_FOUND,
+  );
+}
+
+      // Only pending or confirmed appointments can enter the queue.
+      if (
+        appointment.status !== AppointmentStatus.PENDING &&
+        appointment.status !== AppointmentStatus.CONFIRMED
+      ) {
+        throw new BadRequestException(
+          QueueMessages.QUEUE_INVALID_STATUS,
+        );
+      }
+
+      // Prevent an appointment from being added to the queue twice.
+      const existingQueue = await queueRepository.findOne({
+        where: {
+          appointment: { id: appointment.id },
+        },
+      });
+
+      if (existingQueue) {
+        throw new ConflictException(
+          QueueMessages.APPOINTMENT_ALREADY_QUEUED,
+        );
+      }
+    }
+
+    // Generate queue number.
+    const lastQueue = await queueRepository
+      .createQueryBuilder('queue')
+      .innerJoin('queue.business', 'business')
+      .where('business.id = :businessId', { businessId })
+      .orderBy('queue.queueNumber', 'DESC')
+      .getOne();
+
+    const queueNumber = (lastQueue?.queueNumber ?? 0) + 1;
+
+    // Build customer name from the registered user.
+    const customerName =
+      [user.firstName, user.lastName]
+        .filter(Boolean)
+        .join(' ')
+        .trim() || null;
+
+    // Create queue entry.
+    const queue = queueRepository.create({
+      queueNumber,
+      customerName,
+      status: QueueStatus.WAITING,
+      joinedAt: new Date(),
+      business,
+      user,
+      appointment,
+    });
+
+    const savedQueue = await queueRepository.save(queue);
+
+    // Mark appointment as checked in within the same transaction.
+    if (appointment) {
+      appointment.status = AppointmentStatus.CHECKED_IN;
+      await appointmentRepository.save(appointment);
+    }
+
+    // Record queue creation in history.
+    await this.queueHistoryService.create({
+      manager,
+      queue: savedQueue,
+      event: QueueEvent.CREATED,
+      previousStatus: null,
+      newStatus: QueueStatus.WAITING,
+      changedById: ownerId,
+    });
+
+    return {
+      response: {
+        message: QueueMessages.QUEUE_CREATED,
+        data: savedQueue,
+      },
+      eventPayload: this.createEventPayload(savedQueue, businessId),
+    };
+  });
+
+  // Emit only after successful transaction commit.
+  this.queueGateway.emitQueueCreated(result.eventPayload);
+  this.queueGateway.emitPredictionUpdated(businessId);
+
+  return result.response;
+}
+
+
+  // Update Queue Status.
   async updateStatus(
     businessId: string,
     queueId: string,
@@ -321,11 +412,16 @@ export class QueueService {
         throw new NotFoundException(QueueMessages.QUEUE_NOT_FOUND);
       }
 
+      // Preserve previous status before updating.
+      const previousStatus = queue.status;
       const newStatus = updateQueueStatusDto.status;
 
-      // Validate Status Transition
+      // Validate status transition.
       const allowedTransitions: Record<QueueStatus, QueueStatus[]> = {
-        [QueueStatus.WAITING]: [QueueStatus.CALLED, QueueStatus.CANCELLED],
+        [QueueStatus.WAITING]: [
+          QueueStatus.CALLED,
+          QueueStatus.CANCELLED,
+        ],
         [QueueStatus.CALLED]: [
           QueueStatus.SERVING,
           QueueStatus.CANCELLED,
@@ -337,11 +433,13 @@ export class QueueService {
         [QueueStatus.NO_SHOW]: [],
       };
 
-      if (!allowedTransitions[queue.status].includes(newStatus)) {
-        throw new BadRequestException(QueueMessages.QUEUE_INVALID_STATUS);
+      if (!allowedTransitions[previousStatus].includes(newStatus)) {
+        throw new BadRequestException(
+          QueueMessages.QUEUE_INVALID_STATUS,
+        );
       }
 
-      // Update Timestamps
+      // Update timestamps.
       if (newStatus === QueueStatus.CALLED) {
         queue.calledAt = new Date();
       }
@@ -358,6 +456,16 @@ export class QueueService {
 
       const updatedQueue = await queueRepository.save(queue);
 
+      // Record status transition in the same transaction.
+      await this.queueHistoryService.create({
+        manager,
+        queue: updatedQueue,
+        event: QueueEvent.STATUS_CHANGED,
+        previousStatus,
+        newStatus,
+        changedById: ownerId,
+      });
+
       return {
         response: {
           message: QueueMessages.QUEUE_UPDATED,
@@ -368,18 +476,24 @@ export class QueueService {
       };
     });
 
-    // Emit after transaction commit
+    // Emit after successful transaction commit.
     if (result.newStatus === QueueStatus.CANCELLED) {
       this.queueGateway.emitQueueCancelled(result.eventPayload);
     } else {
       this.queueGateway.emitQueueUpdated(result.eventPayload);
     }
 
+    this.queueGateway.emitPredictionUpdated(businessId);
+
     return result.response;
   }
 
-  // Cancel Queue Entry
-  async remove(businessId: string, queueId: string, ownerId: string) {
+  // Cancel Queue Entry.
+  async remove(
+    businessId: string,
+    queueId: string,
+    ownerId: string,
+  ) {
     const result = await this.dataSource.transaction(async (manager) => {
       const businessRepository = manager.getRepository(Business);
       const queueRepository = manager.getRepository(Queue);
@@ -413,28 +527,46 @@ export class QueueService {
         queue.status === QueueStatus.CANCELLED ||
         queue.status === QueueStatus.NO_SHOW
       ) {
-        throw new BadRequestException(QueueMessages.QUEUE_INVALID_STATUS);
+        throw new BadRequestException(
+          QueueMessages.QUEUE_INVALID_STATUS,
+        );
       }
+
+      const previousStatus = queue.status;
 
       queue.status = QueueStatus.CANCELLED;
 
       const cancelledQueue = await queueRepository.save(queue);
 
+      // Record cancellation in history.
+      await this.queueHistoryService.create({
+        manager,
+        queue: cancelledQueue,
+        event: QueueEvent.STATUS_CHANGED,
+        previousStatus,
+        newStatus: QueueStatus.CANCELLED,
+        changedById: ownerId,
+      });
+
       return {
         response: {
           message: QueueMessages.QUEUE_CANCELLED,
         },
-        eventPayload: this.createEventPayload(cancelledQueue, businessId),
+        eventPayload: this.createEventPayload(
+          cancelledQueue,
+          businessId,
+        ),
       };
     });
 
-    // Emit after transaction commit
+    // Emit only after successful transaction commit.
     this.queueGateway.emitQueueCancelled(result.eventPayload);
+    this.queueGateway.emitPredictionUpdated(businessId);
 
     return result.response;
   }
 
-  // Create Safe Socket Event Payload
+  // Create safe socket event payload.
   private createEventPayload(
     queue: Queue,
     businessId: string,
@@ -443,6 +575,7 @@ export class QueueService {
       id: queue.id,
       businessId,
       queueNumber: queue.queueNumber,
+      customerName: queue.customerName ?? null,
       status: queue.status,
       joinedAt: queue.joinedAt,
       calledAt: queue.calledAt,

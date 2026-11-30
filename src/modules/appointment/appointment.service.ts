@@ -1,3 +1,4 @@
+
 import {
   Injectable,
   NotFoundException,
@@ -20,6 +21,7 @@ import {
   BusinessMessages,
   ServiceMessages,
 } from '../../common/enums/messages.enum';
+
 import { AppointmentStatus } from './enums/appointment-status.enum';
 
 @Injectable()
@@ -42,7 +44,10 @@ export class AppointmentService {
       .innerJoin('appointment.business', 'business')
       .where('business.id = :businessId', { businessId })
       .andWhere('appointment.status IN (:...statuses)', {
-        statuses: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED],
+        statuses: [
+          AppointmentStatus.PENDING,
+          AppointmentStatus.CONFIRMED,
+        ],
       })
       .andWhere('appointment.startAt < :endAt', { endAt })
       .andWhere('appointment.endAt > :startAt', { startAt });
@@ -56,7 +61,9 @@ export class AppointmentService {
     const conflict = await query.getOne();
 
     if (conflict) {
-      throw new ConflictException(AppointmentMessages.APPOINTMENT_CONFLICT);
+      throw new ConflictException(
+        AppointmentMessages.APPOINTMENT_CONFLICT,
+      );
     }
   }
 
@@ -77,7 +84,9 @@ export class AppointmentService {
       });
 
       if (!business) {
-        throw new NotFoundException(BusinessMessages.BUSINESS_NOT_FOUND);
+        throw new NotFoundException(
+          BusinessMessages.BUSINESS_NOT_FOUND,
+        );
       }
 
       const service = await serviceRepository.findOne({
@@ -88,11 +97,15 @@ export class AppointmentService {
       });
 
       if (!service) {
-        throw new NotFoundException(ServiceMessages.SERVICE_NOT_FOUND);
+        throw new NotFoundException(
+          ServiceMessages.SERVICE_NOT_FOUND,
+        );
       }
 
       if (!service.isActive) {
-        throw new BadRequestException(AppointmentMessages.SERVICE_INACTIVE);
+        throw new BadRequestException(
+          AppointmentMessages.SERVICE_INACTIVE,
+        );
       }
 
       const startAt = new Date(createAppointmentDto.startAt);
@@ -103,7 +116,9 @@ export class AppointmentService {
         );
       }
 
-      const endAt = new Date(startAt.getTime() + service.duration * 60 * 1000);
+      const endAt = new Date(
+        startAt.getTime() + service.duration * 60 * 1000,
+      );
 
       await this.checkConflict(
         appointmentRepository,
@@ -122,7 +137,8 @@ export class AppointmentService {
         service,
       });
 
-      const savedAppointment = await appointmentRepository.save(appointment);
+      const savedAppointment =
+        await appointmentRepository.save(appointment);
 
       return {
         message: AppointmentMessages.APPOINTMENT_CREATED,
@@ -131,8 +147,13 @@ export class AppointmentService {
     });
   }
 
-  // Get All Appointments Of A Business
-  async findAll(businessId: string, ownerId: string, page = 1, limit = 10) {
+  // Get All Active Appointments Of A Business
+  async findAll(
+    businessId: string,
+    ownerId: string,
+    page = 1,
+    limit = 10,
+  ) {
     const currentPage = Math.max(1, page);
     const currentLimit = Math.min(100, Math.max(1, limit));
 
@@ -145,6 +166,12 @@ export class AppointmentService {
       .leftJoinAndSelect('appointment.user', 'user')
       .where('business.id = :businessId', { businessId })
       .andWhere('business.ownerId = :ownerId', { ownerId })
+      .andWhere('appointment.status IN (:...statuses)', {
+        statuses: [
+          AppointmentStatus.PENDING,
+          AppointmentStatus.CONFIRMED,
+        ],
+      })
       .orderBy('appointment.startAt', 'ASC')
       .skip((currentPage - 1) * currentLimit)
       .take(currentLimit);
@@ -163,7 +190,11 @@ export class AppointmentService {
   }
 
   // Get Appointment By ID
-  async findOne(businessId: string, appointmentId: string, ownerId: string) {
+  async findOne(
+    businessId: string,
+    appointmentId: string,
+    ownerId: string,
+  ) {
     const appointment = await this.dataSource
       .getRepository(Appointment)
       .createQueryBuilder('appointment')
@@ -176,7 +207,9 @@ export class AppointmentService {
       .getOne();
 
     if (!appointment) {
-      throw new NotFoundException(AppointmentMessages.APPOINTMENT_NOT_FOUND);
+      throw new NotFoundException(
+        AppointmentMessages.APPOINTMENT_NOT_FOUND,
+      );
     }
 
     return { data: appointment };
@@ -202,7 +235,9 @@ export class AppointmentService {
       });
 
       if (!business) {
-        throw new NotFoundException(BusinessMessages.BUSINESS_NOT_FOUND);
+        throw new NotFoundException(
+          BusinessMessages.BUSINESS_NOT_FOUND,
+        );
       }
 
       const appointment = await appointmentRepository.findOne({
@@ -211,15 +246,19 @@ export class AppointmentService {
           business: { id: businessId },
         },
         relations: { service: true },
+        lock: { mode: 'pessimistic_write' },
       });
 
       if (!appointment) {
-        throw new NotFoundException(AppointmentMessages.APPOINTMENT_NOT_FOUND);
+        throw new NotFoundException(
+          AppointmentMessages.APPOINTMENT_NOT_FOUND,
+        );
       }
 
       if (
         appointment.status === AppointmentStatus.CANCELLED ||
-        appointment.status === AppointmentStatus.COMPLETED
+        appointment.status === AppointmentStatus.COMPLETED ||
+        appointment.status === AppointmentStatus.CHECKED_IN
       ) {
         throw new BadRequestException(
           AppointmentMessages.INVALID_APPOINTMENT_TIME,
@@ -236,7 +275,8 @@ export class AppointmentService {
         }
 
         const endAt = new Date(
-          startAt.getTime() + appointment.service.duration * 60 * 1000,
+          startAt.getTime() +
+            appointment.service.duration * 60 * 1000,
         );
 
         await this.checkConflict(
@@ -255,7 +295,8 @@ export class AppointmentService {
         appointment.note = updateAppointmentDto.note;
       }
 
-      const updatedAppointment = await appointmentRepository.save(appointment);
+      const updatedAppointment =
+        await appointmentRepository.save(appointment);
 
       return {
         message: AppointmentMessages.APPOINTMENT_UPDATED,
@@ -265,7 +306,11 @@ export class AppointmentService {
   }
 
   // Delete Appointment
-  async remove(businessId: string, appointmentId: string, ownerId: string) {
+  async remove(
+    businessId: string,
+    appointmentId: string,
+    ownerId: string,
+  ) {
     const repository = this.dataSource.getRepository(Appointment);
 
     const appointment = await repository
@@ -277,7 +322,9 @@ export class AppointmentService {
       .getOne();
 
     if (!appointment) {
-      throw new NotFoundException(AppointmentMessages.APPOINTMENT_NOT_FOUND);
+      throw new NotFoundException(
+        AppointmentMessages.APPOINTMENT_NOT_FOUND,
+      );
     }
 
     await repository.remove(appointment);
